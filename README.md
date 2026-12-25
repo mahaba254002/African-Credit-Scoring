@@ -1,7 +1,7 @@
 # African Credit Scoring Challenge
 
 ![Python Version](https://img.shields.io/badge/python-3.8%2B-blue)
-![ML Models](https://img.shields.io/badge/Models-LightGBM%20%7C%20XGBoost-green)
+![ML Models](https://img.shields.io/badge/Models-LightGBM%20%7C%20XGBoost%20%7C%20CatBoost-green)
 ![Task](https://img.shields.io/badge/Task-Binary%20Classification-orange)
 
 A credit scoring model for African micro-lending, built for a Zindi competition. It predicts whether a borrower will default on a loan.
@@ -20,16 +20,17 @@ Scores are out-of-fold, from 5-fold cross-validation **grouped by customer**: ev
 | :--- | :--- |
 | LightGBM | 0.990 |
 | XGBoost | 0.992 |
-| **Ensemble (equal weights)** | **0.993** |
+| CatBoost | 0.996 |
+| **Ensemble (equal weights)** | **0.996** |
 
-For the ensemble at the F1-optimal threshold (0.63):
+For the ensemble at the F1-optimal threshold (0.74):
 
 | Metric | Value |
 | :--- | :--- |
-| PR-AUC (average precision) | 0.875, against a 0.018 baseline |
-| F1 on defaults | 0.833 |
-| Precision on defaults | 0.777 |
-| Recall on defaults | 0.897 |
+| PR-AUC (average precision) | 0.881, against a 0.018 baseline |
+| F1 on defaults | 0.836 |
+| Precision on defaults | 0.791 |
+| Recall on defaults | 0.886 |
 
 With 1.8% positives, ROC AUC is a flattering metric, so PR-AUC and F1 are the numbers to judge this model by. It finds about nine defaults in ten, and roughly one in five of its default flags is a false alarm.
 
@@ -53,7 +54,7 @@ The fix:
 | Ensemble ROC AUC | 0.9988 | 0.9929 |
 | F1 on defaults | 0.968 | 0.833 |
 
-Both columns come from running the two versions of `credit_scoring_pipeline.py` on the same data with LightGBM and XGBoost. The AUC barely moved; the F1, which is what a lender would act on, dropped by 13 points. That gap is the size of the illusion the leak created.
+Both columns come from running the two versions of `credit_scoring_pipeline.py` on the same data with LightGBM and XGBoost only, so that the comparison changes one thing. Adding CatBoost to the fixed version gives the headline results above. The AUC barely moved; the F1, which is what a lender would act on, dropped by 13 points. That gap is the size of the illusion the leak created.
 
 `african_credit_scoring.ipynb` is the original exploratory notebook and still contains the leaky feature; `model_comparison.png` and `oof_pr_confusion.png` were produced by it. Use the script for correct results.
 
@@ -69,7 +70,7 @@ Both columns come from running the two versions of `credit_scoring_pipeline.py` 
 
 ### Models
 
-LightGBM and XGBoost, each with class weighting for the imbalance and early stopping, averaged into an ensemble. CatBoost is used as a third model if it is installed; the results above are from LightGBM and XGBoost only.
+LightGBM, XGBoost and CatBoost, each with class weighting for the imbalance and early stopping, averaged into an ensemble. The script still runs without CatBoost if it is not installed.
 
 ### Threshold
 
@@ -81,6 +82,16 @@ The decision threshold is chosen on the out-of-fold predictions to maximise F1, 
 
 `repayment_ratio` and `lender_repay_ratio` lead, followed by timing features and the lender's prior default rate.
 
+## Takeaways
+
+1. **A score that looks too good usually is.** An AUC of 0.9997 on a problem with 1.8% positives should have been a warning. The first thing to check is whether any feature is built from the label.
+2. **Features built from the target need a time boundary.** "This customer's default rate" is only legitimate if it uses outcomes that were known when the loan was made. Computing it over the whole table hands the model the answer.
+3. **The validation split has to match how the model will be used.** Rows here are not independent: borrowers repeat and loans are split across lenders. Splitting by row tests memory; splitting by customer tests generalisation.
+4. **Pick the metric for the decision, not for the headline.** Fixing the leak moved AUC by 0.006 and F1 by 0.13. On rare events AUC hides most of what matters, so precision, recall and PR-AUC are reported alongside it.
+5. **Simple signals carry most of the weight.** The cost of the loan (`repayment_ratio`) and the lender's own track record are the strongest predictors. None of the macro-economic indicators is among the twenty most important features, which is expected with a single training country.
+6. **An ensemble helps a little, not a lot.** The three boosted-tree models agree closely. The ensemble's AUC (0.996) matches CatBoost on its own, and adding CatBoost to the other two moved F1 only from 0.833 to 0.836.
+7. **What is still unproven.** The model has never been scored on Ghanaian loans with known outcomes, so the cross-country claim remains a hypothesis.
+
 ## Limitations
 
 - The threshold is tuned on the same out-of-fold predictions it is reported on, so the F1 is slightly optimistic.
@@ -90,7 +101,7 @@ The decision threshold is chosen on the out-of-fold predictions to maximise F1, 
 ## How to run
 
 ```bash
-pip install lightgbm xgboost scikit-learn pandas numpy matplotlib seaborn
+pip install lightgbm xgboost catboost scikit-learn pandas numpy matplotlib seaborn
 python credit_scoring_pipeline.py
 ```
 
