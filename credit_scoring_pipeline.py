@@ -19,8 +19,12 @@ Strategy
 1. Rigorous EDA with class-imbalance diagnostics
 2. Rich feature engineering (temporal, financial ratios,
    multi-lender aggregations, country economic indicators)
-3. No target leakage - feature engineering on combined data,
-   labels never visible to test set
+3. No target leakage:
+   - customer and lender default history uses only loans that were
+     already due before the current loan was disbursed, so a row never
+     sees its own outcome
+   - validation folds are grouped by customer, so the score estimates
+     performance on borrowers the model has never seen
 4. Cross-validated ensemble: LightGBM + XGBoost (+ CatBoost)
 5. Threshold optimisation on OOF predictions (F1)
 6. SampleSubmission-compatible output
@@ -70,9 +74,9 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 from pathlib import Path
 
-from sklearn.model_selection import StratifiedKFold
+from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.metrics import (
-    roc_auc_score, classification_report,
+    roc_auc_score, average_precision_score, classification_report,
     precision_recall_curve, ConfusionMatrixDisplay,
 )
 from sklearn.preprocessing import LabelEncoder
@@ -213,27 +217,65 @@ loan_agg = (
 )
 loan_agg["loan_std_share"].fillna(0.0, inplace=True)
 
-# Customer history - derived from TRAIN only (no leakage to test labels)
+# Customer volume stats (no labels involved)
 cust_agg = (
-    train.groupby("customer_id", sort=False)
+    all_raw.groupby("customer_id", sort=False)
     .agg(
         cust_n_loans      =("tbl_loan_id",  "nunique"),
         cust_avg_amount   =("Total_Amount", "mean"),
         cust_max_amount   =("Total_Amount", "max"),
-        cust_default_rate =("target",       "mean"),   # label mean - train only
     )
+    .reset_index()
+)
+lender_agg = (
+    all_raw.groupby("lender_id", sort=False)
+    .agg(lender_n_loans=("tbl_loan_id", "nunique"))
     .reset_index()
 )
 
-# Lender reliability stats from TRAIN
-lender_agg = (
-    train.groupby("lender_id", sort=False)
-    .agg(
-        lender_n_loans      =("tbl_loan_id",  "nunique"),
-        lender_default_rate =("target",       "mean"),
-    )
-    .reset_index()
-)
+
+def prior_history(df: pd.DataFrame, key: str, unit: str, prefix: str) -> pd.DataFrame:
+    """Default history of `key` (customer or lender) as it was known when each
+    loan was disbursed.
+
+    Only outcomes of loans that were already DUE before the current loan's
+    disbursement date are counted, so a row can never see its own label or
+    the label of any loan that was still running. Test rows have no label and
+    contribute nothing. A history of zero loans is left as NaN.
+
+    Earlier versions used the plain mean of `target` per customer over the
+    whole training set. That mean included each row's own label, which let
+    the model read the answer and inflated the cross-validated AUC to 0.9997.
+    """
+    d = df[[key, unit, "disbursement_date", "due_date", "target"]].copy()
+    d["disb"] = pd.to_datetime(d["disbursement_date"]).values.astype("datetime64[D]").astype(np.int64)
+    d["due"]  = pd.to_datetime(d["due_date"]).values.astype("datetime64[D]").astype(np.int64)
+    # one outcome per unit (a loan can have several lender rows)
+    known = (d.dropna(subset=["target"])
+               .groupby([key, unit], sort=False)
+               .agg(due=("due", "max"), target=("target", "max"))
+               .reset_index())
+    n_prior   = np.zeros(len(d), dtype=np.float64)
+    n_default = np.zeros(len(d), dtype=np.float64)
+    hist = {k: g.sort_values("due") for k, g in known.groupby(key, sort=False)}
+    for k, idx in d.groupby(key, sort=False).indices.items():
+        g = hist.get(k)
+        if g is None:
+            continue
+        due_sorted = g["due"].values
+        cum = np.concatenate([[0.0], np.cumsum(g["target"].values)])
+        pos = np.searchsorted(due_sorted, d["disb"].values[idx], side="left")
+        n_prior[idx]   = pos
+        n_default[idx] = cum[pos]
+    out = pd.DataFrame(index=df.index)
+    out[f"{prefix}_prior_loans"]    = n_prior
+    out[f"{prefix}_prior_defaults"] = n_default
+    out[f"{prefix}_prior_default_rate"] = np.where(n_prior > 0, n_default / np.maximum(n_prior, 1), np.nan)
+    return out
+
+
+cust_hist   = prior_history(all_raw, "customer_id", "tbl_loan_id", "cust")
+lender_hist = prior_history(all_raw, "lender_id",   "tbl_loan_id", "lender")
 
 # ============================================================
 # 8. Feature engineering function
@@ -329,14 +371,10 @@ combined = feature_engineering(combined)
 combined = combined.merge(loan_agg,  on="tbl_loan_id",  how="left")
 combined = combined.merge(cust_agg,  on="customer_id",  how="left")
 combined = combined.merge(lender_agg, on="lender_id",   how="left")
-
-# Fill customer/lender stats for test rows not seen in train
-FILL_COLS = ["cust_n_loans", "cust_avg_amount", "cust_max_amount",
-             "cust_default_rate", "lender_n_loans", "lender_default_rate"]
-train_mask = combined["ID"].isin(train["ID"])
-for col in FILL_COLS:
-    med = combined.loc[train_mask, col].median()
-    combined[col] = combined[col].fillna(med)
+# row order is unchanged by the left merges, so the history frames line up
+assert (combined["ID"].values == all_raw["ID"].values).all()
+combined = pd.concat([combined, cust_hist, lender_hist], axis=1)
+HISTORY_RATE_COLS = ["cust_prior_default_rate", "lender_prior_default_rate"]
 
 # Drop raw text/date columns
 combined.drop(
@@ -368,6 +406,11 @@ for col in train_fe[FEATURES].select_dtypes(include="object").columns:
     train_fe[col] = le.transform(train_fe[col].astype(str))
     test_fe[col]  = le.transform(test_fe[col].astype(str))
 
+# "No history yet" is information in itself: mark it with -1 instead of a median
+for col in HISTORY_RATE_COLS:
+    train_fe[col] = train_fe[col].fillna(-1.0)
+    test_fe[col]  = test_fe[col].fillna(-1.0)
+
 # Fill any remaining NaN with train-median
 for col in FEATURES:
     if train_fe[col].isna().any() or test_fe[col].isna().any():
@@ -378,6 +421,7 @@ for col in FEATURES:
 # Cast to float32 - required by XGBoost >= 2.0 DMatrix
 X      = train_fe[FEATURES].astype(np.float32).values
 y      = train_fe["target"].astype(np.int32).values
+groups = train_fe["customer_id"].values   # keep each borrower inside one fold
 X_test = test_fe[FEATURES].astype(np.float32).values
 
 print(f"  Feature count   : {len(FEATURES)}")
@@ -447,10 +491,12 @@ if CATBOOST_AVAILABLE:
 # 11. Cross-validated training
 # ============================================================
 print("\n" + "=" * 60)
-print(f"Running {N_FOLDS}-fold stratified cross-validation ...")
+print(f"Running {N_FOLDS}-fold stratified cross-validation, grouped by customer ...")
 
-skf = StratifiedKFold(n_splits=N_FOLDS, shuffle=True,
-                      random_state=RANDOM_STATE)
+# Grouping by customer keeps every loan of a borrower (and every lender row of
+# a loan) in the same fold, so validation borrowers are unseen in training.
+skf = StratifiedGroupKFold(n_splits=N_FOLDS, shuffle=True,
+                           random_state=RANDOM_STATE)
 
 oof_lgb  = np.zeros(len(X), dtype=np.float64)
 oof_xgb  = np.zeros(len(X), dtype=np.float64)
@@ -461,7 +507,7 @@ test_cat = np.zeros(len(X_test), dtype=np.float64)
 
 lgb_models, xgb_models, cat_models = [], [], []
 
-for fold_i, (tr_idx, va_idx) in enumerate(skf.split(X, y), 1):
+for fold_i, (tr_idx, va_idx) in enumerate(skf.split(X, y, groups), 1):
     print(f"\n  -- Fold {fold_i}/{N_FOLDS} --")
     X_tr, X_va = X[tr_idx], X[va_idx]
     y_tr, y_va = y[tr_idx], y[va_idx]
@@ -529,6 +575,8 @@ test_ens = w_lgb * test_lgb + w_xgb * test_xgb + w_cat * test_cat
 
 print(f"\n  Weights  LGB={w_lgb:.3f}  XGB={w_xgb:.3f}  CAT={w_cat:.3f}")
 print(f"  Ensemble OOF AUC : {roc_auc_score(y, oof_ens):.5f}")
+print(f"  Ensemble OOF PR-AUC (average precision) : {average_precision_score(y, oof_ens):.5f}")
+print(f"  Baseline PR-AUC (default rate)          : {y.mean():.5f}")
 
 # ============================================================
 # 13. Threshold optimisation (maximise F1)
